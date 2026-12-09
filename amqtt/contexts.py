@@ -10,7 +10,7 @@ except ImportError:
     class StrEnum(str, Enum):  # type: ignore[no-redef]
         pass
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -46,10 +46,20 @@ class ListenerType(StrEnum):
     TCP = "tcp"
     WS = "ws"
     EXTERNAL = "external"
+    #: MQTT-SN 1.2 gateway reachable over UDP (the dedicated pickup entry point).
+    UDP = "udp"
+    #: Explicit alias for the MQTT-SN 1.2 UDP gateway listener.
+    MQTT_SN = "mqtt-sn"
 
     def __repr__(self) -> str:
         """Display the string value, instead of the enum member."""
         return f'"{self.value!s}"'
+
+
+#: Listener types backed by an MQTT-SN UDP gateway.
+MQTT_SN_LISTENER_TYPES: frozenset[ListenerType] = frozenset(
+    {ListenerType.UDP, ListenerType.MQTT_SN},
+)
 
 
 class Dictable:
@@ -119,6 +129,11 @@ class ListenerConfig(Dictable):
     """Full path to file in PEM format containing the server's private key."""
     reader: str | None = None
     writer: str | None = None
+    predefined_topics: dict[int | str, str] = field(default_factory=dict)
+    """MQTT-SN 1.2 pre-defined topic id -> ordinary MQTT topic name mapping for a
+    ``udp``/``mqtt-sn`` listener.  Keys are the numeric topic identifiers used
+    in MQTT-SN SUBSCRIBE/PUBLISH/PUBACK frames (YAML keys are strings and are
+    coerced to ``int``); values are the MQTT topics console publishers use."""
 
     def __post_init__(self) -> None:
         """Check config for errors and transform fields for easier use."""
@@ -133,6 +148,8 @@ class ListenerConfig(Dictable):
                 msg = f"'{fn}' does not exist : {getattr(self, fn)}"
                 raise FileNotFoundError(msg)
 
+        self.predefined_topics = _normalize_predefined_topics(self.predefined_topics)
+
     def apply(self, other: "ListenerConfig") -> None:
         """Apply the field from 'other', if 'self' field is default."""
         for f in fields(self):
@@ -145,6 +162,86 @@ def default_listeners() -> dict[str, Any]:
     return {
         "default": ListenerConfig()
     }
+
+
+#: Accepted configuration keys (besides the canonical ``predefined_topics``)
+#: carrying the MQTT-SN predefined topic id -> MQTT topic mapping.
+_PREDEFINED_TOPIC_KEY_ALIASES = (
+    "predefined-topics",
+    "predefined_topic_map",
+    "predefined-topic-map",
+    "predefined_topic_ids",
+    "predefined-topic-ids",
+    "topic_map",
+    "topic-map",
+    "topic_ids",
+    "topic-ids",
+    "topics",
+)
+
+
+def _normalize_predefined_topics(raw: Any) -> dict[int, str]:
+    """Coerce a configured predefined-topic mapping to ``{int: str}``."""
+    if not raw:
+        return {}
+    if isinstance(raw, Mapping):
+        items: list[tuple[Any, Any]] = list(raw.items())
+    elif isinstance(raw, list):
+        items = []
+        for entry in raw:
+            if isinstance(entry, Mapping):
+                tid = entry.get("id", entry.get("topic_id", entry.get("topicId")))
+                topic = entry.get("topic", entry.get("name", entry.get("topic_name")))
+                items.append((tid, topic))
+        if not items:
+            return {}
+    else:
+        msg = f"predefined_topics must be a mapping of topic id to topic name, got {type(raw).__name__}"
+        raise ValueError(msg)
+
+    normalized: dict[int, str] = {}
+    for raw_id, raw_topic in items:
+        try:
+            topic_id = int(str(raw_id).strip())
+        except (TypeError, ValueError) as exc:
+            msg = f"MQTT-SN predefined topic id {raw_id!r} must be an integer"
+            raise ValueError(msg) from exc
+        topic = str(raw_topic)
+        if not topic:
+            msg = f"MQTT-SN predefined topic {topic_id} has an empty topic name"
+            raise ValueError(msg)
+        if topic_id == 0 or topic_id == 0xFFFF:
+            msg = f"MQTT-SN predefined topic id {topic_id} is reserved by MQTT-SN 1.2"
+            raise ValueError(msg)
+        normalized[topic_id] = topic
+    return normalized
+
+
+def _normalize_listener_config(listener: dict[str, Any]) -> dict[str, Any]:
+    """Normalize listener dict keys/values accepted for the MQTT-SN gateway."""
+    normalized = dict(listener)
+
+    listener_type = normalized.get("type")
+    if isinstance(listener_type, str):
+        type_value = listener_type.lower().replace("_", "-")
+        if type_value in ("mqttsn", "sn", "mqtt-sn"):
+            type_value = ListenerType.MQTT_SN.value
+        elif type_value == "udp":
+            type_value = ListenerType.UDP.value
+        normalized["type"] = type_value
+
+    if "predefined_topics" not in normalized:
+        for alias in _PREDEFINED_TOPIC_KEY_ALIASES:
+            if alias in normalized and normalized[alias] is not None:
+                normalized["predefined_topics"] = normalized.pop(alias)
+                # drop any remaining spellings of the same mapping
+                for other in _PREDEFINED_TOPIC_KEY_ALIASES:
+                    normalized.pop(other, None)
+                break
+    else:
+        for alias in _PREDEFINED_TOPIC_KEY_ALIASES:
+            normalized.pop(alias, None)
+    return normalized
 
 
 def default_broker_plugins() -> dict[str, Any]:
@@ -185,6 +282,10 @@ class BrokerConfig(Dictable):
      or `BaseTopicPlugin`; the value is a dictionary of configuration options for that plugin. See
      [custom plugins](../plugins/custom_plugins.md) for more information. `list[str | dict[str,Any]]` is deprecated but available
       to support legacy use cases."""
+    mqtt_sn: dict[str, Any] | None = None
+    """Optional top-level MQTT-SN 1.2 UDP gateway configuration: ``{"bind": "127.0.0.1:1885",
+    "predefined_topics": {1: "topic/name"}}``.  The preferred way is to declare a listener with
+    ``type: udp`` (or ``type: mqtt-sn``) and the same ``predefined_topics`` mapping."""
 
     def __post_init__(self) -> None:
         """Check config for errors and transform fields for easier use."""
@@ -194,7 +295,12 @@ class BrokerConfig(Dictable):
         if self.auth is not None or self.topic_check is not None:
             logger.warning("'auth' and 'topic-check' are deprecated, use 'plugins' to define configuration")
 
-        default_listener = self.listeners["default"]
+        default_listener = self.listeners.get("default")
+        if default_listener is None:
+            # Configs may declare only non-default listeners (e.g. a standalone
+            # MQTT-SN UDP gateway); synthesize the conventional default.
+            default_listener = ListenerConfig()
+            self.listeners["default"] = default_listener
         for listener_name, listener in self.listeners.items():
             if listener_name == "default":
                 continue
@@ -217,9 +323,24 @@ class BrokerConfig(Dictable):
             return BrokerConfig()
 
         # patch the incoming dictionary so it can be loaded correctly
+        d = dict(d)
         if "topic-check" in d:
             d["topic_check"] = d["topic-check"]
             del d["topic-check"]
+
+        # Accept top-level MQTT-SN gateway sections under either spelling.
+        for top_alias in ("mqtt-sn", "mqttsn", "mqtt_sn_gateway", "mqtt-sn-gateway"):
+            if top_alias in d and "mqtt_sn" not in d:
+                d["mqtt_sn"] = d.pop(top_alias)
+                break
+
+        # normalize MQTT-SN UDP listener configuration aliases / key spellings
+        listeners = d.get("listeners")
+        if isinstance(listeners, Mapping):
+            d["listeners"] = {
+                name: (_normalize_listener_config(listener) if isinstance(listener, Mapping) else listener)
+                for name, listener in listeners.items()
+            }
 
         # identify EntryPoint plugin loading and prevent 'plugins' from getting defaults
         if ("auth" in d or "topic-check" in d) and "plugins" not in d:

@@ -1,0 +1,34 @@
+---
+# aMQTT configuration with an MQTT-SN 1.2 UDP downlink pickup gateway.
+#
+# The ordinary MQTT 3.1.1 listener stays unchanged: the console keeps publishing
+# to the MQTT topics below with its usual MQTT client.  The MQTT-SN collector
+# speaks only MQTT-SN datagrams on the UDP listener and references topics by
+# the configured pre-defined topic id.  One topic id maps to exactly one
+# ordinary MQTT topic.
+listeners:
+  default:
+    type: tcp
+    bind: 0.0.0.0:1883
+    max_connections: 15
+
+  # MQTT-SN 1.2 gateway (UDP).  `type: udp` and `type: mqtt-sn` are equivalent.
+  mqtt-sn:
+    type: udp
+    bind: 0.0.0.0:1885
+    # Pre-defined MQTT-SN topic id -> ordinary MQTT topic.
+    # YAML keys may be written as integers or strings; hyphenated
+    # `predefined-topics` is accepted as well.
+    predefined_topics:
+      1: river/cmd/collector-1
+      2: river/cmd/collector-2
+      10: river/cmd/shared
+
+session_expiry_interval: 60
+plugins:
+  amqtt.plugins.logging_amqtt.EventLoggerPlugin: {}
+  amqtt.plugins.logging_amqtt.PacketLoggerPlugin: {}
+  amqtt.plugins.authentication.AnonymousAuthPlugin:
+    allow_anonymous: true
+  amqtt.plugins.sys.broker.BrokerSysPlugin:
+    sys_interval: 20

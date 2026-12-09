@@ -22,7 +22,7 @@ from amqtt.adapters import (
     WebSocketsWriter,
     WriterAdapter,
 )
-from amqtt.contexts import Action, BaseContext, BrokerConfig, ListenerConfig, ListenerType
+from amqtt.contexts import Action, BaseContext, BrokerConfig, ListenerConfig, ListenerType, MQTT_SN_LISTENER_TYPES
 from amqtt.errors import AMQTTError, BrokerError, MQTTError, NoDataError
 from amqtt.mqtt.protocol.broker_handler import BrokerProtocolHandler
 from amqtt.session import ApplicationMessage, OutgoingApplicationMessage, Session
@@ -36,7 +36,7 @@ from .plugins.manager import PluginManager
 _BROADCAST: TypeAlias = dict[str, Session | str | bytes | bytearray | int | None]
 
 # Default port numbers
-DEFAULT_PORTS = {"tcp": 1883, "ws": 8883}
+DEFAULT_PORTS = {"tcp": 1883, "ws": 8883, "udp": 1885, "mqtt-sn": 1885}
 AMQTT_MAGIC_VALUE_RET_SUBSCRIBED = 0x80
 
 
@@ -105,6 +105,17 @@ class ExternalServer(Server):
 
     async def close_instance(self) -> None:
         pass
+
+
+class MQTTSNListenerServer(Server):
+    """Server handle wrapping an :class:`~amqtt.mqtt_sn.gateway.MQTTSNGateway` UDP endpoint."""
+
+    def __init__(self, listener_name: str, gateway: Any) -> None:
+        super().__init__(listener_name, gateway)
+        self.gateway = gateway
+
+    async def close_instance(self) -> None:
+        await self.gateway.stop()
 
 
 class BrokerContext(BaseContext):
@@ -198,6 +209,8 @@ class Broker:
 
         self._loop = loop or asyncio.get_running_loop()
         self._servers: dict[str, Server] = {}
+        # Active MQTT-SN 1.2 UDP pickup gateways keyed by listener name.
+        self._mqtt_sn_gateways: dict[str, Any] = {}
         self._init_states()
         self._sessions: dict[str, tuple[Session, BrokerProtocolHandler]] = {}
         self._subscriptions: dict[str, list[tuple[Session, int]]] = {}
@@ -270,11 +283,17 @@ class Broker:
     async def _start_listeners(self) -> None:
         """Start network listeners based on the configuration."""
         for listener_name, listener in self.listeners_config.items():
-            if "bind" not in listener:
+            if "bind" not in listener and listener.type not in MQTT_SN_LISTENER_TYPES:
                 self.logger.debug(f"Listener configuration '{listener_name}' is not bound")
                 continue
 
             max_connections = listener.get("max_connections", -1)
+
+            # MQTT-SN 1.2 over UDP: dedicated datagram pickup gateway.
+            if listener.type in MQTT_SN_LISTENER_TYPES:
+                await self._start_mqtt_sn_listener(listener_name, listener)
+                continue
+
             ssl_context = self._create_ssl_context(listener) if listener.get("ssl", False) else None
 
             # for listeners which are external, don't need to create a server
@@ -295,6 +314,62 @@ class Broker:
                 self._servers[listener_name] = Server(listener_name, instance, max_connections)
 
                 self.logger.info(f"Listener '{listener_name}' bind to {listener['bind']} (max_connections={max_connections})")
+
+        # Optional top-level `mqtt_sn:` configuration section (an alternative
+        # to declaring a `type: udp` listener inside `listeners`).
+        mqtt_sn_config = self.config.get("mqtt_sn") if self.config is not None else None
+        if isinstance(mqtt_sn_config, dict) and mqtt_sn_config:
+            await self._start_standalone_mqtt_sn(mqtt_sn_config)
+
+    async def _start_mqtt_sn_listener(self, listener_name: str, listener: ListenerConfig) -> None:
+        """Start the MQTT-SN UDP gateway for a configured listener."""
+        from amqtt.mqtt_sn.gateway import MQTTSNGateway
+
+        gateway = MQTTSNGateway(self, listener_name, listener, loop=self._loop)
+        try:
+            await gateway.start()
+        except OSError as exc:
+            msg = f"Can't bind MQTT-SN UDP listener '{listener_name}' to {listener.get('bind')}: {exc}"
+            raise BrokerError(msg) from exc
+        self._mqtt_sn_gateways[listener_name] = gateway
+        self._servers[listener_name] = MQTTSNListenerServer(listener_name, gateway)
+        self.logger.info(
+            f"MQTT-SN listener '{listener_name}' bind to UDP {gateway.local_address} "
+            f"with {len(gateway.topic_map)} predefined topic id(s)",
+        )
+
+    async def _start_standalone_mqtt_sn(self, mqtt_sn_config: dict[str, Any]) -> None:
+        """Start an MQTT-SN gateway from the top-level ``mqtt_sn`` config section."""
+        from amqtt.mqtt_sn.gateway import MQTTSNGateway
+
+        listener_name = "mqtt_sn"
+        if listener_name in self._mqtt_sn_gateways:
+            return
+        listener = ListenerConfig(
+            type=ListenerType.MQTT_SN,
+            bind=mqtt_sn_config.get("bind") or mqtt_sn_config.get("address") or "0.0.0.0:1885",
+            predefined_topics=mqtt_sn_config.get("predefined_topics")
+            or mqtt_sn_config.get("predefined-topics")
+            or mqtt_sn_config.get("topics")
+            or {},
+        )
+        gateway = MQTTSNGateway(self, listener_name, listener, loop=self._loop)
+        try:
+            await gateway.start()
+        except OSError as exc:
+            msg = f"Can't bind top-level MQTT-SN UDP gateway: {exc}"
+            raise BrokerError(msg) from exc
+        self._mqtt_sn_gateways[listener_name] = gateway
+        self._servers[listener_name] = MQTTSNListenerServer(listener_name, gateway)
+        self.logger.info(f"Top-level MQTT-SN gateway bind to UDP {gateway.local_address}")
+
+    def get_mqtt_sn_gateway(self, listener_name: str | None = None) -> Any | None:
+        """Return the MQTT-SN gateway for ``listener_name`` (or the only/ first one)."""
+        if listener_name is not None:
+            return self._mqtt_sn_gateways.get(listener_name)
+        if len(self._mqtt_sn_gateways) == 1:
+            return next(iter(self._mqtt_sn_gateways.values()))
+        return next(iter(self._mqtt_sn_gateways.values()), None)
 
     @staticmethod
     def _create_ssl_context(listener: ListenerConfig) -> ssl.SSLContext:
