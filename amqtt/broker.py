@@ -831,10 +831,16 @@ class Broker:
             )
             return False
         if app_message.topic.startswith("$"):
-            self.logger.warning(
-                f"[MQTT-4.7.2-1] - {client_session.client_id} cannot use a topic with a leading $ character."
-            )
-            return False
+            # The MQTT specification reserves leading-$ topics for the broker,
+            # so ordinary application traffic on them is rejected. The device
+            # shadow feature implements its documented API on reserved
+            # namespaces; those are handled by the shadow plugins and must not
+            # tear down the publishing client's connection.
+            if not app_message.topic.startswith(("$shadow/", "$shadow-admin/")):
+                self.logger.warning(
+                    f"[MQTT-4.7.2-1] - {client_session.client_id} cannot use a topic with a leading $ character."
+                )
+                return False
 
         permitted = await self._topic_filtering(client_session, topic=app_message.topic, action=Action.PUBLISH)
         if not permitted:

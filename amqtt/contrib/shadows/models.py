@@ -1,13 +1,22 @@
 from collections.abc import Sequence
 from dataclasses import asdict
+import asyncio
 import logging
 import time
 from typing import Any, Optional
 import uuid
 
-from sqlalchemy import JSON, CheckConstraint, Integer, String, UniqueConstraint, desc, event, func, select
+from sqlalchemy import JSON, CheckConstraint, Integer, String, UniqueConstraint, desc, event, func, inspect, select
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
-from sqlalchemy.orm import DeclarativeBase, Mapped, Mapper, Session, make_transient, mapped_column
+from sqlalchemy.orm import (
+    DeclarativeBase,
+    Mapped,
+    Mapper,
+    Session,
+    make_transient,
+    mapped_column,
+    object_session,
+)
 
 from amqtt.contrib.shadows.states import StateDocument
 
@@ -23,9 +32,26 @@ class ShadowBase(DeclarativeBase):
     pass
 
 
+# Multiple plugins (shadow + administration) may open separate engines against
+# the same SQLite file and sync the schema concurrently. A process-wide lock
+# serializes DDL so two create_all() calls cannot race on an empty database.
+_schema_sync_locks: dict[str, asyncio.Lock] = {}
+
+
+def _schema_lock_for(connection: AsyncConnection) -> asyncio.Lock:
+    database = getattr(connection.engine.url, "database", "") or ":memory:"
+    lock = _schema_sync_locks.get(database)
+    if lock is None:
+        lock = asyncio.Lock()
+        _schema_sync_locks[database] = lock
+    return lock
+
+
 async def sync_shadow_base(connection: AsyncConnection) -> None:
-    """Create tables and table schemas."""
-    await connection.run_sync(ShadowBase.metadata.create_all)
+    """Create tables and table schemas, safe under concurrent plugin startup."""
+    async with _schema_lock_for(connection):
+        # checkfirst skips tables that the racing plugin already created.
+        await connection.run_sync(ShadowBase.metadata.create_all, checkfirst=True)
 
 
 def default_state_document() -> dict[str, Any]:
@@ -100,32 +126,41 @@ def assign_incremental_version(_: Mapper[Any], connection: Session, target: "Sha
 
 
 @event.listens_for(Shadow, "before_update")
-def prevent_update(_mapper: Mapper[Any], _session: Session, _instance: "Shadow") -> None:
-    """Prevent existing shadow from being updated."""
+def prevent_update(_mapper: Mapper[Any], _session: Session, instance: "Shadow") -> None:
+    """Prevent an existing shadow row from being updated in place.
+
+    A shadow that has already been detached and made transient by
+    :func:`convert_update_to_insert` is a brand-new pending row, so it is
+    allowed through. Anything else still attached to a session is a genuine
+    in-place update and is rejected.
+    """
+    if object_session(instance) is None or inspect(instance).transient:
+        return
     raise ShadowUpdateError
 
 
 @event.listens_for(Session, "before_flush")
 def convert_update_to_insert(session: Session, _flush_context: object, _instances: object | None) -> None:
     """Force a shadow to insert a new version, instead of updating an existing."""
-    # Make a copy of the dirty set so we can safely mutate the session
-    dirty = list(session.dirty)
-
-    for obj in dirty:
-        if not session.is_modified(obj, include_collections=False):
-            continue  # skip unchanged
-
-        # You can scope this to a particular class
+    # Snapshot the dirty set; we mutate the session while iterating.
+    for obj in list(session.dirty):
         if not isinstance(obj, Shadow):
             continue
 
-        # Clone logic: convert update into insert
-        session.expunge(obj)         # remove from session
-        make_transient(obj)          # remove identity and history
-        obj.id = ""                  # clear primary key
-        obj.version += 1             # bump version or modify fields
+        state = inspect(obj)
+        # Already converted to a pending transient insert in an earlier flush.
+        if state.transient or state.pending:
+            continue
 
-        session.add(obj)             # re-add as new object
+        # Detach the persisted row and turn it into a standalone object that
+        # will be re-inserted as the next version. No is_modified() shortcut:
+        # a crash-recovered / identity-mapped object can carry changes that the
+        # modification flag does not surface.
+        session.expunge(obj)
+        make_transient(obj)
+        obj.id = str(uuid.uuid4())  # fresh primary key for the new version row
+        obj.version = (obj.version or 0) + 1
+        session.add(obj)
 
 
 _listener_example = '''#

@@ -38,6 +38,7 @@ async def db_session_maker(db_connection):
     db_session_maker = async_sessionmaker(engine, expire_on_commit=False)
 
     yield db_session_maker
+    await engine.dispose()
 
 
 @pytest.fixture
@@ -51,6 +52,7 @@ async def shadow_plugin(db_connection):
     shadow_plugin = ShadowPlugin(ctx)
     await shadow_plugin.on_broker_pre_start()
     yield shadow_plugin
+    await shadow_plugin.close()
 
 
 @pytest.mark.asyncio

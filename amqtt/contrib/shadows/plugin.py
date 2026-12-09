@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from amqtt.broker import BrokerContext
 from amqtt.contexts import Action
+from amqtt.contrib.shadows.admin import configure_sqlite_engine, ensure_incremental_vacuum
 from amqtt.contrib.shadows.messages import (
     GetAcceptedMessage,
     GetRejectedMessage,
@@ -51,12 +52,20 @@ class ShadowPlugin(BasePlugin[BrokerContext]):
         self._shadows: dict[DeviceID, dict[ShadowName, StateDocument]] = defaultdict(dict)
 
         self._engine = create_async_engine(self.config.connection)
+        configure_sqlite_engine(self._engine)
         self._db_session_maker = async_sessionmaker(self._engine, expire_on_commit=False)
 
     async def on_broker_pre_start(self) -> None:
-        """Sync the schema."""
+        """Sync the schema and enable crash-safe storage settings."""
         async with self._engine.begin() as conn:
             await sync_shadow_base(conn)
+        # VACUUM (only needed for pre-existing databases) needs its own
+        # autocommit connection, handled inside the helper.
+        await ensure_incremental_vacuum(self._engine)
+
+    async def close(self) -> None:
+        """Dispose the database engine on broker shutdown."""
+        await self._engine.dispose()
 
     @staticmethod
     def shadow_topic_match(topic: str) -> ShadowTopic | None:
@@ -112,8 +121,8 @@ class ShadowPlugin(BasePlugin[BrokerContext]):
             accept_msg = UpdateAcceptedMessage(
                 state=next_state.state,
                 metadata=next_state.metadata,
-                timestamp=123,
-                version=1
+                timestamp=shadow.created_at,
+                version=shadow.version
             )
 
             await self.context.broadcast_message(accept_msg.topic(st.device_id, st.name), accept_msg.to_message())

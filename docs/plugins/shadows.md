@@ -199,4 +199,12 @@ included is the `ShadowTopicAuthPlugin`. This allows (authorizes) a device to on
        `ShadowTopicAuthPlugin` only handles topic authorization. Another plugin should be used to authenticate client device
         connections to the broker. See [file auth](packaged_plugins.md#password-file-auth-plugin),
         [http auth](http.md), [db auth](auth_db.md) or [certificate auth](cert.md) plugins. Or create your own:
-        [auth plugins](custom_plugins.md#authentication-plugins): 
+        [auth plugins](custom_plugins.md#authentication-plugins):
+
+## Administration: rollback points and online compaction
+
+The SQLite deployment additionally supports named, group-wide rollback points and
+online, crash-safe compaction of shadow history, both over an MQTT
+`$shadow-admin` topic tree and a local `shadow_admin` command line. See
+[Shadow Administration](shadow_admin.md) for the full reference.
+

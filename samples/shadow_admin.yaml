@@ -1,0 +1,24 @@
+# Broker configuration with device shadows plus local administration.
+# Start with:  amqtt --config samples/shadow_admin.yaml
+listeners:
+  default:
+    type: tcp
+    bind: 0.0.0.0:1883
+    max_connections: 100
+
+plugins:
+  amqtt.plugins.authentication.AnonymousAuthPlugin:
+    allow_anonymous: true
+
+  # Device shadow traffic on $shadow/<device_id>/<shadow_name>/...
+  amqtt.contrib.shadows.ShadowPlugin:
+    connection: "sqlite+aiosqlite:///shadows.db"
+
+  # Operator administration on $shadow-admin/...
+  amqtt.contrib.shadows.ShadowAdminPlugin:
+    connection: "sqlite+aiosqlite:///shadows.db"
+
+  # Optional: only these operator usernames may touch $shadow-admin/#
+  amqtt.contrib.shadows.ShadowAdminTopicAuthPlugin:
+    operators:
+      - ops-console

@@ -113,6 +113,8 @@ device_creds = "amqtt.scripts.device_creds:main"
 user_mgr = "amqtt.scripts.manage_users:main"
 topic_mgr = "amqtt.scripts.manage_topics:main"
 
+shadow_admin = "amqtt.contrib.shadows.admin_cli:app"
+
 [tool.hatch.build]
 exclude = [
   ".venv*",

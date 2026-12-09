@@ -27,6 +27,13 @@ These are fully supported plugins but require additional dependencies to be inst
    and provides MQTT topic-based communication channels to retrieve and update a shadow.<br/>
    `amqtt.contrib.shadows.ShadowPlugin`
 
+- [Shadow Administration](shadow_admin.md)<br/>
+  Named group rollback points for shadow desired settings and online, crash-safe
+   compaction of shadow history in the SQLite deployment, over MQTT or the
+   `shadow_admin` command line.<br/>
+   `amqtt.contrib.shadows.ShadowAdminPlugin`
+   `amqtt.contrib.shadows.ShadowAdminTopicAuthPlugin`
+
 - [Certificate Auth](cert.md)<br/>
   Using client-specific certificates, signed by a common authority (even if self-signed) provides
    a highly secure way of authenticating mqtt clients. Often used with IoT devices where a unique
