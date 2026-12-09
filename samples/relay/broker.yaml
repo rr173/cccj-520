@@ -1,0 +1,18 @@
+# Local edge broker: devices and on-site subscribers connect here (MQTT 3.1.1).
+# The relay plugin mirrors matching telemetry to the current upstream broker.
+listeners:
+  default:
+    type: tcp
+    bind: 0.0.0.0:1883
+plugins:
+  amqtt.plugins.logging_amqtt.EventLoggerPlugin:
+  amqtt.plugins.authentication.AnonymousAuthPlugin:
+    allow_anonymous: true
+  amqtt.plugins.relay.RelayPlugin:
+    # only telemetry under this literal topic prefix is relayed
+    topic_prefix: "warehouse/"
+    # initial upstream; change at runtime with the 'switch' control command
+    upstream: "mqtt://upstream1:1883"
+    # admin control interface (line-based TCP protocol, see README.md)
+    control_host: "0.0.0.0"
+    control_port: 8899

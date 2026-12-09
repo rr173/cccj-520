@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Plugin: telemetry relay to a runtime-switchable upstream MQTT broker (`amqtt.plugins.relay.RelayPlugin`),
+  with a line-based TCP control interface (`switch`/`current`/`status` commands) and a
+  docker-compose sample under `samples/relay/`
+
 ## 0.11.3
 
 API changes:

@@ -1,0 +1,10 @@
+# Upstream broker (e.g. in the data center). Plain aMQTT broker; the same
+# config is used for both upstreams in docker-compose.yaml.
+listeners:
+  default:
+    type: tcp
+    bind: 0.0.0.0:1883
+plugins:
+  amqtt.plugins.logging_amqtt.EventLoggerPlugin:
+  amqtt.plugins.authentication.AnonymousAuthPlugin:
+    allow_anonymous: true

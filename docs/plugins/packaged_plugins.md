@@ -252,3 +252,60 @@ and `on_mqtt_packet_received`.
 plugins:
   amqtt.plugins.logging_amqtt.PacketLoggerPlugin:
 ```
+
+
+### Telemetry Relay
+
+`amqtt.plugins.relay.RelayPlugin`
+
+Bridges device telemetry to a remote ("upstream") MQTT broker, for example one
+located in a data center. Every legal, non-retained QoS 1 publish whose topic
+starts with `topic_prefix` is re-published to the current upstream with the
+same topic and payload (QoS 1, not retained). Devices and local subscribers
+keep using their plain MQTT 3.1.1 connections to the local broker; no
+device-side change is needed.
+
+Each message is assigned to exactly one upstream: the one that is current when
+the broker processes the publish. Messages acknowledged to the device (PUBACK)
+before a switch are delivered to the old upstream, even if that upstream is
+temporarily unreachable; messages published after a switch go to the new
+upstream. Switching never waits for the old upstream to drain or recover.
+Queues are held in memory, so delivery is only guaranteed while the local
+broker process runs.
+
+**Configuration**
+
+- `topic_prefix` - string, only relay messages whose topic starts with this literal prefix (default: `""`, matches all non-`$` topics)
+- `upstream` - string, initial upstream URI, e.g. `mqtt://upstream1:1883` (default: none; can be set later via `switch`)
+- `control_host` - string, bind address of the admin control interface (default: `127.0.0.1`)
+- `control_port` - int, TCP port of the admin control interface; `0` disables it (default: `8899`)
+- `connect_timeout` - float, seconds to wait for an upstream connection attempt (default: `5.0`)
+- `ack_timeout` - float, seconds to wait for an upstream PUBACK before reconnecting and retrying (default: `10.0`)
+- `reconnect_interval` - float, seconds between upstream reconnection attempts (default: `1.0`)
+- `client_id_prefix` - string, upstream MQTT client ids are `<client_id_prefix>-<n>` (default: `amqtt-relay`)
+
+```yaml
+plugins:
+  amqtt.plugins.relay.RelayPlugin:
+    topic_prefix: "warehouse/"
+    upstream: "mqtt://upstream1:1883"
+    control_host: "0.0.0.0"
+    control_port: 8899
+```
+
+**Runtime control protocol**
+
+The control interface is a line-based TCP protocol (`nc <host> 8899`): send one
+command per line, receive one single-line response per command. Responses start
+with `OK` on success and `ERROR` on failure, so the outcome of a switch request
+is always explicit.
+
+- `switch <upstream-uri>` - point the relay at another upstream, e.g. `switch mqtt://upstream2:1883`; replies `OK switched from <old> to <new>`. Takes effect immediately, without waiting for the old upstream.
+- `current` - reply `OK <current upstream uri>` (or `OK none`)
+- `status` - reply `OK <json>` with the current upstream, per-upstream queue depths and delivery counters
+- `ping` - reply `OK pong`
+- `help` - list the commands
+- `quit` - close the control connection
+
+See `samples/relay/` for a complete docker-compose setup with a local broker,
+two upstreams and concurrent publishers.

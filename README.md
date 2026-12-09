@@ -29,6 +29,7 @@
     - LDAP user and/or topic auth
     - JWT user and/or topic auth
     - Fail over session persistence
+    - Telemetry relay to a runtime-switchable upstream MQTT broker
 
 ## Installation
 

@@ -1,0 +1,54 @@
+# Telemetry relay sample topology.
+#
+#   devices ──> broker (local edge broker, relay plugin)
+#                    ├──── warehouse/* telemetry ──> upstream1 (data center A)
+#                    └──── after 'switch' ─────────> upstream2 (data center B)
+#
+# The local broker, both upstreams and the concurrent publishers each run in
+# their own container. Devices keep using plain MQTT 3.1.1 against the local
+# broker before, during and after an upstream switch.
+
+services:
+  broker:
+    build: ..
+    command: ["amqtt", "-c", "/etc/amqtt/broker.yaml", "-d"]
+    volumes:
+      - ./broker.yaml:/etc/amqtt/broker.yaml:ro
+    ports:
+      - "1883:1883"   # device-facing MQTT 3.1.1 listener
+      - "8899:8899"   # relay admin control interface
+    depends_on:
+      - upstream1
+      - upstream2
+
+  upstream1:
+    build: ..
+    command: ["amqtt", "-c", "/etc/amqtt/upstream.yaml"]
+    volumes:
+      - ./upstream.yaml:/etc/amqtt/upstream.yaml:ro
+    ports:
+      - "1884:1883"
+
+  upstream2:
+    build: ..
+    command: ["amqtt", "-c", "/etc/amqtt/upstream.yaml"]
+    volumes:
+      - ./upstream.yaml:/etc/amqtt/upstream.yaml:ro
+    ports:
+      - "1885:1883"
+
+  publisher-a:
+    build: ..
+    command: ["python", "/opt/relay/publisher.py", "mqtt://broker:1883", "warehouse/", "device-1", "device-2"]
+    volumes:
+      - ./publisher.py:/opt/relay/publisher.py:ro
+    depends_on:
+      - broker
+
+  publisher-b:
+    build: ..
+    command: ["python", "/opt/relay/publisher.py", "mqtt://broker:1883", "warehouse/", "device-3", "device-4"]
+    volumes:
+      - ./publisher.py:/opt/relay/publisher.py:ro
+    depends_on:
+      - broker
