@@ -24,10 +24,10 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+from pathlib import Path
 import signal
 import sys
 import time
-from pathlib import Path
 
 # Run under `python -I` (isolated): the current directory and the script's own
 # directory stay off sys.path, so planted modules cannot be imported. The
@@ -38,15 +38,15 @@ if _TRUSTED_SITE not in sys.path:
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine  # noqa: E402
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine  # ruff: ignore[module-import-not-at-top-of-file]
 
-from amqtt.contrib.shadows.admin import (  # noqa: E402
-    UnknownRollbackPointError,
+from amqtt.contrib.shadows.admin import (  # ruff: ignore[module-import-not-at-top-of-file]
     ShadowAdminService,
+    UnknownRollbackPointError,
     configure_sqlite_engine,
 )
-from amqtt.contrib.shadows.models import Shadow, sync_shadow_base  # noqa: E402
-from amqtt.contrib.shadows.states import State, StateDocument  # noqa: E402
+from amqtt.contrib.shadows.models import Shadow, sync_shadow_base  # ruff: ignore[module-import-not-at-top-of-file]
+from amqtt.contrib.shadows.states import State, StateDocument  # ruff: ignore[module-import-not-at-top-of-file]
 
 DEVICES = ["device-alpha", "device-bravo", "device-charlie"]
 SHADOW_NAME = "cfg"
@@ -96,7 +96,7 @@ async def worker(db_path: Path, state_file: Path, ready_writer: int) -> None:
                         point_name, [(d, SHADOW_NAME) for d in DEVICES]
                     )
                     state.setdefault("registered", []).append(point_name)
-                except Exception:  # noqa: BLE001 - duplicate means it survived
+                except Exception:  # ruff: ignore[blind-except] - duplicate means it survived
                     pass
 
             for point_name in POINT_NAMES:
@@ -116,7 +116,7 @@ async def worker(db_path: Path, state_file: Path, ready_writer: int) -> None:
     finally:
         try:
             state_file.write_text(json.dumps(state))
-        except Exception:  # noqa: BLE001
+        except Exception:  # ruff: ignore[blind-except]
             pass
         await engine.dispose()
 
@@ -130,7 +130,7 @@ def spawn_worker(db_path: Path, state_file: Path, error_log: Path) -> tuple[int,
         os.setsid()
         try:
             asyncio.run(worker(db_path, state_file, writer))
-        except BaseException:  # noqa: BLE001
+        except BaseException:  # ruff: ignore[blind-except]
             import traceback
 
             error_log.write_text(traceback.format_exc())

@@ -11,23 +11,22 @@ errors, and online compaction keeping both points usable.
 from __future__ import annotations
 
 import json
-import os
+from pathlib import Path
 import sys
 import tempfile
 import threading
 import time
-from pathlib import Path
 
 _TRUSTED_SITE = "/home/node/.local/lib/python3.11/site-packages"
 if _TRUSTED_SITE not in sys.path:
     sys.path.insert(0, _TRUSTED_SITE)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import asyncio  # noqa: E402
+import asyncio  # ruff: ignore[module-import-not-at-top-of-file]
 
-import paho.mqtt.client as mqtt  # noqa: E402
+import paho.mqtt.client as mqtt  # ruff: ignore[module-import-not-at-top-of-file]
 
-from amqtt.broker import Broker  # noqa: E402
+from amqtt.broker import Broker  # ruff: ignore[module-import-not-at-top-of-file]
 
 PORT = 11883
 DEVICE_A, DEVICE_B, SHADOW = "device-alpha", "device-bravo", "cfg"

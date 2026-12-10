@@ -13,10 +13,19 @@ plugins:
   # Device shadow traffic on $shadow/<device_id>/<shadow_name>/...
   amqtt.contrib.shadows.ShadowPlugin:
     connection: "sqlite+aiosqlite:///shadows.db"
+    # Identity of the site this broker serves. All shadow records are tagged
+    # and scoped with it, so several sites can share one database after a
+    # merge. Must match the ShadowAdminPlugin site below. Default: "".
+    site: ""
 
   # Operator administration on $shadow-admin/...
+  # Includes the online site merge: publish
+  #   $shadow-admin/merge  {"target": "sqlite+aiosqlite:////path/to/target.db"}
+  # on the *source* broker to merge its database into the target site's
+  # database and switch this broker over without disconnecting any client.
   amqtt.contrib.shadows.ShadowAdminPlugin:
     connection: "sqlite+aiosqlite:///shadows.db"
+    site: ""
 
   # Optional: only these operator usernames may touch $shadow-admin/#
   amqtt.contrib.shadows.ShadowAdminTopicAuthPlugin:

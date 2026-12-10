@@ -201,10 +201,12 @@ included is the `ShadowTopicAuthPlugin`. This allows (authorizes) a device to on
         [http auth](http.md), [db auth](auth_db.md) or [certificate auth](cert.md) plugins. Or create your own:
         [auth plugins](custom_plugins.md#authentication-plugins):
 
-## Administration: rollback points and online compaction
+## Administration: rollback points, online compaction and site merge
 
-The SQLite deployment additionally supports named, group-wide rollback points and
-online, crash-safe compaction of shadow history, both over an MQTT
-`$shadow-admin` topic tree and a local `shadow_admin` command line. See
-[Shadow Administration](shadow_admin.md) for the full reference.
+The SQLite deployment additionally supports named, group-wide rollback points,
+online, crash-safe compaction of shadow history, and an online merge of one
+site's shadow database into another site's database (both MQTT endpoints keep
+serving; same-named shadows stay independent per site) - all over an MQTT
+`$shadow-admin` topic tree and, for the local operations, a `shadow_admin`
+command line. See [Shadow Administration](shadow_admin.md) for the full reference.
 

@@ -1,6 +1,6 @@
+import asyncio
 from collections.abc import Sequence
 from dataclasses import asdict
-import asyncio
 import logging
 import time
 from typing import Any, Optional
@@ -64,6 +64,12 @@ class Shadow(ShadowBase):
 
     id: Mapped[str | None] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
 
+    # Site identity of the broker that owns this record. Shadows from several
+    # sites can share one database after a merge; each broker only ever reads
+    # and writes rows carrying its own site, so same-named shadows of two
+    # sites stay independent records with independent version sequences.
+    site: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+
     device_id: Mapped[str] = mapped_column(String(128), nullable=False)
     name: Mapped[str] = mapped_column(String(128), nullable=False)
     version: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -74,7 +80,7 @@ class Shadow(ShadowBase):
 
     __table_args__ = (
         CheckConstraint("version > 0", name="check_quantity_positive"),
-        UniqueConstraint("device_id", "name", "version", name="uq_device_id_name_version"),
+        UniqueConstraint("site", "device_id", "name", "version", name="uq_site_device_id_name_version"),
     )
 
     @property
@@ -88,10 +94,11 @@ class Shadow(ShadowBase):
         self._state = asdict(value)
 
     @classmethod
-    async def latest_version(cls, session: AsyncSession, device_id: str, name: str) -> Optional["Shadow"]:
+    async def latest_version(cls, session: AsyncSession, device_id: str, name: str, site: str = "") -> Optional["Shadow"]:
         """Get the latest version of the shadow associated with the device and name."""
         stmt = (
             select(cls).where(
+                cls.site == site,
                 cls.device_id == device_id,
                 cls.name == name
             ).order_by(desc(cls.version)).limit(1)
@@ -100,10 +107,11 @@ class Shadow(ShadowBase):
         return result.scalar_one_or_none()
 
     @classmethod
-    async def all(cls, session: AsyncSession, device_id: str, name: str) -> Sequence["Shadow"]:
+    async def all(cls, session: AsyncSession, device_id: str, name: str, site: str = "") -> Sequence["Shadow"]:
         """Return a list of all shadows associated with the device and name."""
         stmt = (
                 select(cls).where(
+                    cls.site == site,
                     cls.device_id == device_id,
                     cls.name == name
                 ).order_by(desc(cls.version)))
@@ -113,10 +121,15 @@ class Shadow(ShadowBase):
 
 @event.listens_for(Shadow, "before_insert")
 def assign_incremental_version(_: Mapper[Any], connection: Session, target: "Shadow") -> None:
-    """Get the latest version of the state document."""
+    """Get the latest version of the state document.
+
+    Versions are assigned per site: two sites sharing a database keep
+    independent, strictly increasing sequences for same-named shadows.
+    """
     stmt = (
         select(func.max(Shadow.version))
         .where(
+            Shadow.site == target.site,
             Shadow.device_id == target.device_id,
             Shadow.name == target.name
         )

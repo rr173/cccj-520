@@ -318,7 +318,7 @@ class MQTTSNGateway:
                 await self.handle_datagram(data, addr)
             except asyncio.CancelledError:
                 raise
-            except Exception:  # noqa: BLE001 - a bad datagram must never kill the worker
+            except Exception:
                 self.logger.exception("MQTT-SN datagram handler failure for %s", addr)
                 self.record_error(sn.CAT_INTERNAL, addr, "unexpected handler exception")
             finally:
@@ -336,7 +336,7 @@ class MQTTSNGateway:
             await self._dispatch(frame, addr)
         except sn.SnProtocolError as exc:
             self.record_error(exc.category, addr, exc.detail, msg_type=exc.msg_type or frame.msg_type)
-        except Exception:  # noqa: BLE001
+        except Exception:
             self.logger.exception(
                 "MQTT-SN dispatch failure: msg_type=0x%02X addr=%s bytes=%d",
                 frame.msg_type,
@@ -384,7 +384,7 @@ class MQTTSNGateway:
             return
         try:
             self._transport.sendto(packet, addr)
-        except Exception:  # noqa: BLE001 - a send failure must not affect other devices
+        except Exception:
             self.logger.exception("Failed to send MQTT-SN datagram to %s", addr)
             self.record_error(CAT_SOCKET_ERROR, addr, "sendto failed")
 
@@ -497,7 +497,7 @@ class MQTTSNGateway:
             return
 
         device = self._bind_endpoint(client_id, addr)
-        device.sleep_duration = connect.duration if connect.duration else device.sleep_duration
+        device.sleep_duration = connect.duration or device.sleep_duration
         self.logger.info(
             "MQTT-SN CONNECT accepted: client_id=%s addr=%s:%s clean_session=%s keep_alive=%s "
             "subscriptions=%d queued_inflight=%s",
@@ -570,7 +570,7 @@ class MQTTSNGateway:
         # (MQTT 3.1.1) are matched and buffered for this device session.
         try:
             granted_qos = await self.broker.add_subscription((mqtt_topic, 1), device.session)
-        except Exception:  # noqa: BLE001
+        except Exception:
             self.logger.exception(
                 "broker.add_subscription failed for client %s topic %r", client_id, mqtt_topic,
             )

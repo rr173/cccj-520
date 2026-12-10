@@ -199,6 +199,7 @@ class Frame:
         length_width: number of bytes occupied by the length field (1 or 3).
         body: bytes following the message type byte.
         raw: the original datagram.
+
     """
 
     msg_type: int

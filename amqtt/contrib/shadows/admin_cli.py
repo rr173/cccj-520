@@ -20,8 +20,8 @@ import json
 from pathlib import Path
 from typing import Any
 
-import typer
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+import typer
 
 from amqtt.contrib.shadows.admin import (
     RollbackError,

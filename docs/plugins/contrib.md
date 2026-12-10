@@ -28,9 +28,10 @@ These are fully supported plugins but require additional dependencies to be inst
    `amqtt.contrib.shadows.ShadowPlugin`
 
 - [Shadow Administration](shadow_admin.md)<br/>
-  Named group rollback points for shadow desired settings and online, crash-safe
-   compaction of shadow history in the SQLite deployment, over MQTT or the
-   `shadow_admin` command line.<br/>
+  Named group rollback points for shadow desired settings, online crash-safe
+   compaction of shadow history, and an online merge of one site's shadow
+   database into another site's database in the SQLite deployment, over MQTT
+   or the `shadow_admin` command line.<br/>
    `amqtt.contrib.shadows.ShadowAdminPlugin`
    `amqtt.contrib.shadows.ShadowAdminTopicAuthPlugin`
 

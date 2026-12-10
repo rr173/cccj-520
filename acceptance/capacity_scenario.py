@@ -18,9 +18,9 @@ from __future__ import annotations
 
 import asyncio
 import os
+from pathlib import Path
 import sys
 import tempfile
-from pathlib import Path
 
 # Run under `python -I` (isolated): the current directory and the script's own
 # directory stay off sys.path, so planted modules cannot be imported. The
@@ -32,11 +32,11 @@ if _TRUSTED_SITE not in sys.path:
 # Allow running straight from a fresh source checkout.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine  # noqa: E402
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine  # ruff: ignore[module-import-not-at-top-of-file]
 
-from amqtt.contrib.shadows.admin import ShadowAdminService, configure_sqlite_engine  # noqa: E402
-from amqtt.contrib.shadows.models import Shadow, sync_shadow_base  # noqa: E402
-from amqtt.contrib.shadows.states import State, StateDocument  # noqa: E402
+from amqtt.contrib.shadows.admin import ShadowAdminService, configure_sqlite_engine  # ruff: ignore[module-import-not-at-top-of-file]
+from amqtt.contrib.shadows.models import Shadow, sync_shadow_base  # ruff: ignore[module-import-not-at-top-of-file]
+from amqtt.contrib.shadows.states import State, StateDocument  # ruff: ignore[module-import-not-at-top-of-file]
 
 SHADOW_COUNT = 32
 OVERWRITES_PER_SHADOW = 4096
@@ -111,7 +111,7 @@ async def main(db_path: Path) -> int:
     assert first_snapshot_done
 
     size_before = database_files_total(db_path)
-    print(f"writes={writes} size_before_compaction={size_before/1024/1024:.2f} MiB")
+    print(f"writes={writes} size_before_compaction={size_before / 1024 / 1024:.2f} MiB")
 
     result = await service.compact_shadow_history(batch_size=1024)
     size_after = database_files_total(db_path)
@@ -125,11 +125,11 @@ async def main(db_path: Path) -> int:
     assert len(applied) == SHADOW_COUNT
 
     print(f"deleted_versions={result.deleted_versions}")
-    print(f"size_after_compaction={size_after/1024/1024:.2f} MiB (limit 16 MiB)")
+    print(f"size_after_compaction={size_after / 1024 / 1024:.2f} MiB (limit 16 MiB)")
 
     await engine.dispose()
     final_size = database_files_total(db_path)
-    print(f"size_after_engine_dispose={final_size/1024/1024:.2f} MiB")
+    print(f"size_after_engine_dispose={final_size / 1024 / 1024:.2f} MiB")
 
     if final_size >= LIMIT_BYTES:
         print("FAIL: database footprint exceeds the 16 MiB budget")

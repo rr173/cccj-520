@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Shadows: online site merge (`$shadow-admin/merge`) - move one site's whole
+  SQLite shadow database into another site's database while both MQTT
+  endpoints keep serving; shadow records and rollback points are tagged with
+  a per-broker `site` identity (new optional plugin config, backwards
+  compatible), so same-named shadows of two sites stay independent with
+  strictly increasing per-site versions; existing databases are migrated
+  automatically at startup, and a merged broker follows the recorded
+  redirect if restarted with a stale configuration
+- Shadows: concurrent updates of the same shadow from different connections
+  no longer fail on version conflicts (all shadow writes of a broker are
+  serialized through the shared storage write permit, with retry)
 - Plugin: telemetry relay to a runtime-switchable upstream MQTT broker (`amqtt.plugins.relay.RelayPlugin`),
   with a line-based TCP control interface (`switch`/`current`/`status` commands) and a
   docker-compose sample under `samples/relay/`

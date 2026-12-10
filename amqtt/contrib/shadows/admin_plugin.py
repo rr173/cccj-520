@@ -1,7 +1,8 @@
 """MQTT entry points for local shadow administration operations.
 
-Operators drive the rollback-point and online compaction features over the
-same broker as the device traffic, using the ``$shadow-admin`` topic tree:
+Operators drive the rollback-point, online compaction and database-merge
+features over the same broker as the device traffic, using the
+``$shadow-admin`` topic tree:
 
 | Request topic                       | Purpose                                   |
 |-------------------------------------|-------------------------------------------|
@@ -11,6 +12,8 @@ same broker as the device traffic, using the ``$shadow-admin`` topic tree:
 | ``$shadow-admin/rollback/delete``   | Delete a rollback point                   |
 | ``$shadow-admin/rollback/apply``    | Restore a whole group atomically          |
 | ``$shadow-admin/compact``           | Reclaim shadow-history disk space online  |
+| ``$shadow-admin/merge``             | Merge this site's database into another's |
+| ``$shadow-admin/merge/status``      | Inspect the state of the last merge       |
 
 Every request gets either an ``.../accepted`` or an ``.../rejected`` reply.
 Rejected replies always carry an explicit numeric ``code`` and human readable
@@ -25,26 +28,30 @@ import json
 import re
 from typing import Any
 
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-
 from amqtt.broker import BrokerContext
 from amqtt.contexts import Action
 from amqtt.contrib.shadows.admin import (
     CompactionInProgressError,
+    MergeError,
     RollbackError,
     ShadowAdminService,
-    configure_sqlite_engine,
     dumps_result,
     ensure_incremental_vacuum,
+    ensure_shadow_schema,
 )
-from amqtt.contrib.shadows.models import sync_shadow_base
+from amqtt.contrib.shadows.merge import ShadowMergeService, read_merged_away_target
+from amqtt.contrib.shadows.storage import (
+    ShadowStorageRouter,
+    acquire_shared_storage,
+    release_shared_storage,
+)
 from amqtt.plugins.base import BasePlugin, BaseTopicPlugin
 from amqtt.session import ApplicationMessage, Session
 
 ADMIN_TOPIC_PREFIX = "$shadow-admin"
 
 admin_topic_re = re.compile(
-    r"^\$shadow-admin/(?P<resource>rollback|compact)(?:/(?P<action>[a-z]+))?$"
+    r"^\$shadow-admin/(?P<resource>rollback|compact|merge)(?:/(?P<action>[a-z]+))?$"
 )
 
 
@@ -64,23 +71,35 @@ class ShadowAdminPlugin(BasePlugin[BrokerContext]):
 
     def __init__(self, context: BrokerContext) -> None:
         super().__init__(context)
-        self._engine = create_async_engine(self.config.connection)
-        configure_sqlite_engine(self._engine)
-        self._db_session_maker = async_sessionmaker(self._engine, expire_on_commit=False)
-        self._service = ShadowAdminService(self._db_session_maker, self._engine)
+        self._storage: ShadowStorageRouter = acquire_shared_storage(
+            self.config.connection, self.config.site
+        )
+        self._service = ShadowAdminService(storage=self._storage)
+        self._merge_service = ShadowMergeService(self._storage)
         self._compaction_task: asyncio.Task[Any] | None = None
+        self._closed = False
 
     async def on_broker_pre_start(self) -> None:
-        """Create the rollback tables alongside the shadow schema."""
-        async with self._engine.begin() as conn:
-            await sync_shadow_base(conn)
-        await ensure_incremental_vacuum(self._engine)
+        """Create the administration tables alongside the shadow schema."""
+        await ensure_shadow_schema(self._storage.engine, self._storage.site)
+        await ensure_incremental_vacuum(self._storage.engine)
+        # Follow a recorded merge redirect, exactly like the shadow plugin.
+        target = await read_merged_away_target(self._storage.engine)
+        if target is not None and target != self._storage.connection:
+            self.context.logger.warning(
+                "shadow database was merged into '%s'; switching storage to the merge target",
+                target,
+            )
+            await self._storage.switch_to(target)
+            await ensure_shadow_schema(self._storage.engine, self._storage.site)
 
     async def close(self) -> None:
-        """Dispose the database engine on broker shutdown."""
+        """Release the shared storage on broker shutdown."""
         if self._compaction_task is not None and not self._compaction_task.done():
             self._compaction_task.cancel()
-        await self._engine.dispose()
+        if not self._closed:
+            self._closed = True
+            await release_shared_storage(self._storage)
 
     @property
     def service(self) -> ShadowAdminService:
@@ -116,11 +135,15 @@ class ShadowAdminPlugin(BasePlugin[BrokerContext]):
                 await self._dispatch_rollback(topic, action or "", payload)
             elif resource == "compact":
                 await self._dispatch_compact(topic, action, payload)
+            elif resource == "merge":
+                await self._dispatch_merge(topic, action, payload)
         except AdminMessageError as exc:
             await self._reject(topic, exc.code, exc.message)
         except RollbackError as exc:
             await self._reject(topic, exc.code, str(exc))
-        except Exception:  # noqa: BLE001 - reply instead of killing the broker
+        except MergeError as exc:
+            await self._reject(topic, exc.code, str(exc))
+        except Exception:
             self.context.logger.exception("shadow admin operation failed")
             await self._reject(topic, 500, "internal administration error")
 
@@ -165,11 +188,35 @@ class ShadowAdminPlugin(BasePlugin[BrokerContext]):
         async def _run() -> None:
             try:
                 await self._service.compact_shadow_history(batch_size=batch_size)
-            except Exception:  # noqa: BLE001 - logged for the operator
+            except Exception:
                 self.context.logger.exception("background compaction failed")
 
         self._compaction_task = asyncio.ensure_future(_run())
         await self._accept(topic, {"status": "compaction_started", "batch_size": batch_size})
+
+    async def _dispatch_merge(self, topic: str, action: str | None, payload: dict[str, Any]) -> None:
+        if action in (None, "start"):
+            target = payload.get("target")
+            if not isinstance(target, str) or not target:
+                raise AdminMessageError(400, "payload requires a non-empty string field 'target'")
+            batch_size = payload.get("batch_size", 512)
+            if not isinstance(batch_size, int) or batch_size <= 0:
+                raise AdminMessageError(400, "batch_size must be a positive integer")
+            # The merge is awaited: the accepted reply is the authoritative
+            # result - when it arrives, the old database may be decommissioned.
+            result = await self._merge_service.merge_into(target, batch_size=batch_size)
+            await self._accept(topic, result)
+        elif action == "status":
+            await self._accept(
+                topic,
+                {
+                    "merging": self._storage.merging,
+                    "last_result": self._merge_service.last_result,
+                    "last_error": self._merge_service.last_error,
+                },
+            )
+        else:
+            raise AdminMessageError(400, f"unknown merge action '{action}'")
 
     # -- payload parsing ---------------------------------------------------
 
@@ -227,6 +274,11 @@ class ShadowAdminPlugin(BasePlugin[BrokerContext]):
         """SQLAlchemy async connection string, e.g.
         ``sqlite+aiosqlite:///shadows.db`` (same database as ShadowPlugin)."""
 
+        site: str = ""
+        """Identity of the site this broker serves; must match the `site` of
+        the ShadowPlugin of the same broker. Rollback points are scoped to
+        the site, and a non-empty site is required to run a database merge."""
+
 
 class ShadowAdminTopicAuthPlugin(BaseTopicPlugin):
     """Restrict the ``$shadow-admin`` tree to configured operator accounts.
@@ -256,8 +308,8 @@ class ShadowAdminTopicAuthPlugin(BaseTopicPlugin):
 
 
 __all__ = [
+    "ADMIN_TOPIC_PREFIX",
+    "AdminMessageError",
     "ShadowAdminPlugin",
     "ShadowAdminTopicAuthPlugin",
-    "AdminMessageError",
-    "ADMIN_TOPIC_PREFIX",
 ]

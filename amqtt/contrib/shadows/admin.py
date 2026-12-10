@@ -15,21 +15,35 @@ committed or fully absent after recovery.
 
 from __future__ import annotations
 
+from dataclasses import asdict, dataclass, is_dataclass
 import json
 import logging
-import os
+import pathlib
 import time
-import uuid
-from dataclasses import dataclass
 from typing import Any
+import uuid
 
 import aiosqlite
-from sqlalchemy import JSON, ForeignKey, Integer, String, delete, event, func, select
+from sqlalchemy import JSON, ForeignKey, Integer, MetaData, String, UniqueConstraint, delete, func, select
+from sqlalchemy.dialects import sqlite as sa_sqlite
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.schema import CreateIndex, CreateTable
 
-from amqtt.contrib.shadows.models import Shadow, ShadowBase
+from amqtt.contrib.shadows.models import Shadow, ShadowBase, sync_shadow_base
 from amqtt.contrib.shadows.states import StateDocument
+
+# configure_sqlite_engine / ensure_incremental_vacuum are re-exported for
+# backwards compatibility (they moved to amqtt.contrib.shadows.storage but
+# remain importable from here).
+from amqtt.contrib.shadows.storage import (  # pylint: disable=unused-import
+    LocalShadowStorage,
+    ShadowStorageRouter,
+    configure_sqlite_engine as configure_sqlite_engine,
+    ensure_incremental_vacuum as ensure_incremental_vacuum,
+    native_sqlite_path,
+    sqlite_path_from_engine,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -80,79 +94,140 @@ class CompactionInProgressError(RollbackError):
         super().__init__("shadow history compaction is already in progress")
 
 
+class MergeError(Exception):
+    """Base class for database-merge administration errors."""
+
+    code = 500
+
+
+class MergeInProgressError(MergeError):
+    """Raised when a second merge is started while one is still running."""
+
+    code = 409
+
+    def __init__(self) -> None:
+        super().__init__("shadow database merge is already in progress")
+
+
+class MergeBusyError(MergeError):
+    """Raised when a merge cannot start because compaction is running."""
+
+    code = 409
+
+    def __init__(self) -> None:
+        super().__init__("shadow history compaction is in progress")
+
+
+class MergeValidationError(MergeError):
+    """Raised for malformed merge requests (bad target, missing site, ...)."""
+
+    code = 400
+
+
+class MergeConflictError(MergeError):
+    """Raised when source and target hold different records for one key."""
+
+    code = 409
+
+
+class MergePreconditionError(MergeError):
+    """Raised when the target database is not ready to receive a merge."""
+
+    code = 409
+
+
 # ---------------------------------------------------------------------------
-# Persistent durability configuration for SQLite file databases.
+# Schema migration: pre-'site' databases are rebuilt in place.
 # ---------------------------------------------------------------------------
 
-def configure_sqlite_engine(engine: AsyncEngine) -> None:
-    """Force crash-safe WAL settings on an async SQLite engine.
+_MIGRATED_TABLES = ("shadows_shadow", "shadows_rollback_point")
 
-    In-memory databases (used by some unit tests) are left untouched because
-    WAL is not supported on them.
+
+async def _table_columns(conn: aiosqlite.Connection, table: str) -> list[str] | None:
+    """Return the column names of *table*, or ``None`` if it does not exist."""
+    async with conn.execute(f"PRAGMA table_info({table})") as cursor:
+        rows = await cursor.fetchall()
+    if not rows:
+        return None
+    return [str(row[1]) for row in rows]
+
+
+def _renamed_create_table_ddl(table: str, temporary_name: str) -> str:
+    """Render the current CREATE TABLE DDL of *table* under a different name."""
+    metadata = MetaData()
+    clone = ShadowBase.metadata.tables[table].to_metadata(metadata, name=temporary_name)
+    return str(CreateTable(clone).compile(dialect=sa_sqlite.dialect()))
+
+
+def _index_ddls(table: str) -> list[str]:
+    """Render CREATE INDEX statements for the explicit indexes of *table*."""
+    return [
+        str(CreateIndex(index).compile(dialect=sa_sqlite.dialect()))
+        for index in ShadowBase.metadata.tables[table].indexes
+    ]
+
+
+async def migrate_shadow_schema(db_path: str, site: str) -> None:
+    """Rebuild legacy (pre-``site``) shadow tables, tagging rows with *site*.
+
+    SQLite cannot alter table constraints, so each legacy table is rebuilt:
+    create the new-schema table under a temporary name, copy every row with
+    the configured site, drop the legacy table and rename the new one. The
+    whole rebuild runs in a single transaction with foreign keys temporarily
+    disabled (dropping the legacy rollback-point table would otherwise
+    cascade-delete its entries), so a crash leaves either the untouched
+    legacy schema or the fully migrated one.
+
+    Databases that are already current - or empty - are left alone.
     """
-    url_database = getattr(engine.url, "database", "") or ""
-    is_memory = url_database in (":memory:", "")
-
-    @event.listens_for(engine.sync_engine, "connect")
-    def _set_sqlite_pragma(dbapi_connection: Any, _connection_record: Any) -> None:
-        cursor = dbapi_connection.cursor()
-        try:
-            if is_memory:
-                cursor.execute("PRAGMA foreign_keys=ON")
-                return
-            # auto_vacuum can only change while the database holds no tables,
-            # so it must be issued before any DDL / journal-mode switch that
-            # materializes the database.
-            cursor.execute("PRAGMA auto_vacuum=INCREMENTAL")
-            # WAL lets readers and the MQTT writer make progress while a
-            # compaction transaction deletes old history.
-            cursor.execute("PRAGMA journal_mode=WAL")
-            # FULL: every commit fsyncs the WAL, so acknowledged updates and
-            # registered rollback points survive SIGKILL / power loss.
-            cursor.execute("PRAGMA synchronous=FULL")
-            cursor.execute("PRAGMA foreign_keys=ON")
-            # Writers wait for the write lock instead of failing immediately
-            # when device updates and admin operations interleave.
-            cursor.execute("PRAGMA busy_timeout=30000")
-            cursor.execute("PRAGMA wal_autocheckpoint=1000")
-        finally:
-            cursor.close()
-
-
-def _native_sqlite_path(engine: AsyncEngine) -> str:
-    database = getattr(engine.url, "database", "") or ""
-    if database in (":memory:", ""):
-        msg = "native maintenance connection requires a file-backed SQLite database"
-        raise RuntimeError(msg)
-    return str(database)
-
-
-async def ensure_incremental_vacuum(engine: AsyncEngine) -> None:
-    """Enable incremental auto-vacuum on an already-created database.
-
-    On an empty/new database the connect-time pragma is enough. A database
-    created by an older deployment needs a single ``VACUUM`` rebuild for the
-    change to take effect; this runs once during schema synchronization.
-
-    A separate native aiosqlite connection is used because ``VACUUM`` cannot
-    run inside a transaction and SQLAlchemy wraps PRAGMAs inconsistently.
-    """
-    db_path = _native_sqlite_path(engine)
-    async with aiosqlite.connect(db_path) as conn:
+    async with aiosqlite.connect(db_path, isolation_level=None) as conn:
         await conn.execute("PRAGMA busy_timeout=30000")
-        async with conn.execute("PRAGMA auto_vacuum") as cursor:
-            row = await cursor.fetchone()
-        mode = int(row[0]) if row else 0
-        if mode == 2:
-            return
-        async with conn.execute(
-            "SELECT 1 FROM sqlite_schema WHERE type='table' LIMIT 1"
-        ) as cursor:
-            has_tables = await cursor.fetchone()
-        if has_tables is None:
-            return
-        await conn.execute("VACUUM")
-        await conn.commit()
+        await conn.execute("PRAGMA foreign_keys=OFF")
+        try:
+            # BEGIN IMMEDIATE takes the write lock up front: a concurrently
+            # starting second process either waits or sees the finished
+            # migration when it re-checks inside its own transaction.
+            await conn.execute("BEGIN IMMEDIATE")
+            try:
+                migrated = False
+                for table in _MIGRATED_TABLES:
+                    columns = await _table_columns(conn, table)
+                    if columns is None or "site" in columns:
+                        continue
+                    temporary = f"{table}_sitemigration"
+                    await conn.execute(_renamed_create_table_ddl(table, temporary))
+                    column_list = ", ".join(f'"{column}"' for column in columns)
+                    await conn.execute(
+                        f'INSERT INTO {temporary} ("site", {column_list}) '  # noqa: S608
+                        f"SELECT :site, {column_list} FROM {table}",
+                        {"site": site},
+                    )
+                    await conn.execute(f"DROP TABLE {table}")
+                    await conn.execute(f"ALTER TABLE {temporary} RENAME TO {table}")
+                    for index_ddl in _index_ddls(table):
+                        await conn.execute(index_ddl)
+                    migrated = True
+                if migrated:
+                    logger.info("migrated shadow schema of %s to site-aware layout ('%s')", db_path, site)
+                await conn.execute("COMMIT")
+            except Exception:
+                await conn.execute("ROLLBACK")
+                raise
+        finally:
+            await conn.execute("PRAGMA foreign_keys=ON")
+
+
+async def ensure_shadow_schema(engine: AsyncEngine, site: str) -> None:
+    """Create the current schema, migrating legacy tables if present.
+
+    *site* is the identity existing rows receive when a legacy database is
+    migrated; it is ignored for databases that are already current.
+    """
+    db_path = sqlite_path_from_engine(engine)
+    if db_path is not None:
+        await migrate_shadow_schema(db_path, site)
+    async with engine.begin() as conn:
+        await sync_shadow_base(conn)
 
 
 async def _native_size_info(conn: aiosqlite.Connection) -> tuple[int, int]:
@@ -202,13 +277,22 @@ class RollbackPoint(ShadowBase):
     __tablename__ = "shadows_rollback_point"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    # Site identity of the broker that owns this point; names and sequence
+    # numbers are unique per site, so merged databases keep both sites'
+    # rollback points independent.
+    site: Mapped[str] = mapped_column(String(64), nullable=False, default="")
     # Monotonic registration sequence so listing order is stable even when
     # several points are created within the same second.
-    seq: Mapped[int] = mapped_column(Integer, nullable=False, unique=True, index=True)
-    name: Mapped[str] = mapped_column(String(255), nullable=False, unique=True, index=True)
+    seq: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
     created_at: Mapped[int] = mapped_column(Integer, nullable=False, default=lambda: int(time.time()))
 
-    entries: Mapped[list["RollbackPointEntry"]] = relationship(
+    __table_args__ = (
+        UniqueConstraint("site", "seq", name="uq_site_seq"),
+        UniqueConstraint("site", "name", name="uq_site_name"),
+    )
+
+    entries: Mapped[list[RollbackPointEntry]] = relationship(
         back_populates="rollback_point",
         cascade="all, delete-orphan",
         lazy="selectin",
@@ -280,12 +364,41 @@ class CompactionResult:
 # ---------------------------------------------------------------------------
 
 class ShadowAdminService:
-    """Rollback-point and compaction operations bound to an async engine."""
+    """Rollback-point and compaction operations bound to a shadow storage."""
 
-    def __init__(self, session_maker: async_sessionmaker[AsyncSession], engine: AsyncEngine) -> None:
-        self._session_maker = session_maker
-        self._engine = engine
-        self._compacting = False
+    def __init__(
+        self,
+        session_maker: async_sessionmaker[AsyncSession] | None = None,
+        engine: AsyncEngine | None = None,
+        *,
+        storage: ShadowStorageRouter | LocalShadowStorage | None = None,
+    ) -> None:
+        if storage is None:
+            if session_maker is None or engine is None:
+                msg = "ShadowAdminService requires either storage or session_maker + engine"
+                raise TypeError(msg)
+            storage = LocalShadowStorage(session_maker, engine)
+        self._storage = storage
+        self._site = storage.site
+
+    # Backwards-compatible accessors: operations always resolve the *current*
+    # engine/session maker through the storage, so a runtime database switch
+    # (merge) is picked up immediately.
+    @property
+    def _session_maker(self) -> async_sessionmaker[AsyncSession]:
+        return self._storage.session_maker
+
+    @property
+    def _engine(self) -> AsyncEngine:
+        return self._storage.engine
+
+    @property
+    def _compacting(self) -> bool:
+        return self._storage.compacting
+
+    @_compacting.setter
+    def _compacting(self, value: bool) -> None:
+        self._storage.compacting = value
 
     # -- helpers -----------------------------------------------------------
 
@@ -301,7 +414,10 @@ class ShadowAdminService:
         )
 
     async def _get_point(self, session: AsyncSession, name: str, *, for_update: bool = False) -> RollbackPoint:
-        stmt = select(RollbackPoint).where(RollbackPoint.name == name)
+        stmt = select(RollbackPoint).where(
+            RollbackPoint.site == self._site,
+            RollbackPoint.name == name,
+        )
         if for_update:
             # No-op rendering on SQLite, kept for portability on other backends.
             stmt = stmt.with_for_update()
@@ -311,9 +427,12 @@ class ShadowAdminService:
             raise UnknownRollbackPointError(name)
         return point
 
-    @staticmethod
-    async def _next_seq(session: AsyncSession) -> int:
-        result = await session.execute(select(func.coalesce(func.max(RollbackPoint.seq), 0)))
+    async def _next_seq(self, session: AsyncSession) -> int:
+        result = await session.execute(
+            select(func.coalesce(func.max(RollbackPoint.seq), 0)).where(
+                RollbackPoint.site == self._site
+            )
+        )
         return int(result.scalar_one()) + 1
 
     # -- rollback point registration / query / delete ----------------------
@@ -343,16 +462,19 @@ class ShadowAdminService:
                 seen.add(key)
                 unique_shadows.append(key)
 
-        async with self._session_maker() as session, session.begin():
+        async with self._storage.write_permit(), self._session_maker() as session, session.begin():
             existing = await session.execute(
-                select(RollbackPoint).where(RollbackPoint.name == name)
+                select(RollbackPoint).where(
+                    RollbackPoint.site == self._site,
+                    RollbackPoint.name == name,
+                )
             )
             if existing.scalar_one_or_none() is not None:
                 raise DuplicateRollbackPointError(name)
 
             entries: list[RollbackPointEntry] = []
             for device_id, shadow_name in unique_shadows:
-                latest = await Shadow.latest_version(session, device_id, shadow_name)
+                latest = await Shadow.latest_version(session, device_id, shadow_name, self._site)
                 if latest is None:
                     raise RollbackTargetNotFoundError(device_id, shadow_name)
                 doc = latest.state
@@ -369,6 +491,7 @@ class ShadowAdminService:
                 )
 
             point = RollbackPoint(
+                site=self._site,
                 name=name,
                 seq=await self._next_seq(session),
                 entries=entries,
@@ -390,7 +513,9 @@ class ShadowAdminService:
         async with self._session_maker() as session, session.begin():
             # The monotonic seq column reflects true registration order.
             result = await session.execute(
-                select(RollbackPoint).order_by(RollbackPoint.seq)
+                select(RollbackPoint)
+                .where(RollbackPoint.site == self._site)
+                .order_by(RollbackPoint.seq)
             )
             return [self._summary(point) for point in result.scalars().all()]
 
@@ -410,7 +535,7 @@ class ShadowAdminService:
             )
 
     async def delete_rollback_point(self, name: str) -> None:
-        async with self._session_maker() as session, session.begin():
+        async with self._storage.write_permit(), self._session_maker() as session, session.begin():
             point = await self._get_point(session, name, for_update=True)
             await session.delete(point)
             session.add(
@@ -435,12 +560,12 @@ class ShadowAdminService:
         Either the whole group is restored in one transaction or nothing at
         all changes.
         """
-        async with self._session_maker() as session, session.begin():
+        async with self._storage.write_permit(), self._session_maker() as session, session.begin():
             point = await self._get_point(session, name, for_update=True)
 
             new_versions: dict[tuple[str, str], int] = {}
             for entry in point.entries:
-                latest = await Shadow.latest_version(session, entry.device_id, entry.shadow_name)
+                latest = await Shadow.latest_version(session, entry.device_id, entry.shadow_name, self._site)
                 if latest is None:
                     # The shadow existed at registration time and must still
                     # exist; its latest row is never removed by compaction.
@@ -471,13 +596,14 @@ class ShadowAdminService:
                 # Inserting a brand-new Shadow row yields the next version via
                 # the existing before_insert listener; versions never go back.
                 new_shadow = Shadow(
+                    site=self._site,
                     device_id=entry.device_id,
                     name=entry.shadow_name,
                 )
                 new_shadow.state = restored
                 session.add(new_shadow)
                 await session.flush()
-                new_versions[(entry.device_id, entry.shadow_name)] = new_shadow.version
+                new_versions[entry.device_id, entry.shadow_name] = new_shadow.version
 
             session.add(
                 AdminOpLog(
@@ -504,33 +630,50 @@ class ShadowAdminService:
         Everything else is deleted in small, short-lived transactions so that
         device MQTT updates keep completing while compaction runs.
 
+        The delete set is computed in a **single query snapshot**: on
+        aiosqlite, separate SELECTs of one session are *not* one transaction
+        (each runs in autocommit), so computing protection and candidates in
+        separate queries could delete a live row committed in between. A row
+        that is history at snapshot time can never become protected later -
+        rollback points only ever reference the then-latest row - and rows
+        committed after the snapshot are simply left for the next compaction.
+
         Afterwards the WAL is checkpointed and the database is shrunk with
         ``incremental_vacuum`` so the reclaimed space is returned to the OS.
+
+        Compaction is database-wide: after a merge it reclaims history of
+        every site stored in the database. It never runs concurrently with a
+        merge of this broker's storage (and vice versa).
         """
         if self._compacting:
             raise CompactionInProgressError
+        if self._storage.merging:
+            raise MergeInProgressError
         self._compacting = True
         deleted_total = 0
         reclaimed_total = 0
         try:
-            db_path = _native_sqlite_path(self._engine)
+            db_path = native_sqlite_path(self._engine)
             async with aiosqlite.connect(db_path) as info_conn:
                 page_size, freelist_before = await _native_size_info(info_conn)
 
-            while True:
+            async with self._session_maker() as session, session.begin():
+                candidate_ids = [
+                    row[0]
+                    for row in (
+                        await session.execute(
+                            select(Shadow.id)
+                            .where(~Shadow.id.in_(self._protected_ids_select()))
+                            .order_by(Shadow.device_id, Shadow.name, Shadow.version)
+                        )
+                    ).all()
+                ]
+
+            while candidate_ids:
+                batch, candidate_ids = candidate_ids[:batch_size], candidate_ids[batch_size:]
                 async with self._session_maker() as session, session.begin():
-                    # Recompute protection inside each batch: a rollback point
-                    # registered during compaction must keep its referenced rows.
-                    protected_ids = await self._protected_row_ids(session)
-                    ids_result = await session.execute(
-                        select(Shadow.id).order_by(Shadow.device_id, Shadow.name, Shadow.version)
-                    )
-                    candidate_ids = [row[0] for row in ids_result.all()]
-                    batch = [row_id for row_id in candidate_ids if row_id not in protected_ids][:batch_size]
-                    if not batch:
-                        break
                     await session.execute(delete(Shadow).where(Shadow.id.in_(batch)))
-                    deleted_total += len(batch)
+                deleted_total += len(batch)
                 if progress_cb is not None:
                     await _maybe_await(progress_cb(deleted_total))
 
@@ -557,55 +700,58 @@ class ShadowAdminService:
         finally:
             self._compacting = False
 
-    async def _protected_row_ids(self, session: AsyncSession) -> set[str]:
-        """Return ids of shadow rows that must survive compaction."""
+    @staticmethod
+    def _protected_ids_select() -> Any:
+        """Build a SELECT of the ids of every shadow row that must survive.
+
+        Protected are the newest row of every shadow (its live state) and
+        every row referenced by a rollback entry; the site of a rollback
+        entry comes from its parent rollback point. Used as a subquery so the
+        whole delete-set computation happens in one statement/snapshot.
+        """
         latest_subq = (
-            select(func.max(Shadow.version).label("max_version"), Shadow.device_id, Shadow.name)
-            .group_by(Shadow.device_id, Shadow.name)
+            select(
+                func.max(Shadow.version).label("max_version"),
+                Shadow.site,
+                Shadow.device_id,
+                Shadow.name,
+            )
+            .group_by(Shadow.site, Shadow.device_id, Shadow.name)
             .subquery()
         )
-        latest_rows = await session.execute(
-            select(Shadow.id).join(
-                latest_subq,
-                (Shadow.device_id == latest_subq.c.device_id)
-                & (Shadow.name == latest_subq.c.name)
-                & (Shadow.version == latest_subq.c.max_version),
+        latest_ids = select(Shadow.id).join(
+            latest_subq,
+            (Shadow.site == latest_subq.c.site)
+            & (Shadow.device_id == latest_subq.c.device_id)
+            & (Shadow.name == latest_subq.c.name)
+            & (Shadow.version == latest_subq.c.max_version),
+        )
+        referenced_ids = (
+            select(Shadow.id)
+            .join(
+                RollbackPointEntry,
+                (Shadow.device_id == RollbackPointEntry.device_id)
+                & (Shadow.name == RollbackPointEntry.shadow_name)
+                & (Shadow.version == RollbackPointEntry.source_version),
+            )
+            .join(
+                RollbackPoint,
+                (RollbackPointEntry.rollback_point_id == RollbackPoint.id)
+                & (Shadow.site == RollbackPoint.site),
             )
         )
-        protected: set[str] = {row[0] for row in latest_rows.all()}
-
-        # Every row referenced by a rollback entry. Entries store the source
-        # version rather than the row id, so resolve via natural keys.
-        entries = await session.execute(
-            select(
-                RollbackPointEntry.device_id,
-                RollbackPointEntry.shadow_name,
-                RollbackPointEntry.source_version,
-            )
-        )
-        for device_id, shadow_name, source_version in entries.all():
-            row = await session.execute(
-                select(Shadow.id).where(
-                    Shadow.device_id == device_id,
-                    Shadow.name == shadow_name,
-                    Shadow.version == source_version,
-                )
-            )
-            row_id = row.scalar_one_or_none()
-            if row_id is not None:
-                protected.add(row_id)
-        return protected
+        return latest_ids.union(referenced_ids)
 
     def database_files_total_bytes(self) -> int:
         """Sum lengths of every SQLite-related file used by this feature."""
-        db_path = _sqlite_path_from_engine(self._engine)
-        if db_path is None or not os.path.exists(db_path):
+        db_path = sqlite_path_from_engine(self._engine)
+        if db_path is None or not pathlib.Path(db_path).exists():
             return 0
         total = 0
         for suffix in ("", "-wal", "-shm", "-journal"):
             candidate = db_path + suffix
-            if os.path.exists(candidate):
-                total += os.path.getsize(candidate)
+            if pathlib.Path(candidate).exists():
+                total += pathlib.Path(candidate).stat().st_size
         return total
 
 
@@ -633,16 +779,6 @@ def _restore_meta(value: Any) -> Any:
     if isinstance(value, dict):
         return {key: _restore_meta(item) for key, item in value.items()}
     return value
-
-
-def _sqlite_path_from_engine(engine: AsyncEngine) -> str | None:
-    url = getattr(engine, "url", None)
-    if url is None or not str(url).startswith("sqlite"):
-        return None
-    database = getattr(url, "database", "")
-    if database in (":memory:", "", None):
-        return None
-    return str(database)
 
 
 async def _maybe_await(value: Any) -> None:
@@ -675,4 +811,7 @@ def _json_default(obj: Any) -> Any:
         }
     if isinstance(obj, tuple):
         return list(obj)
+    if is_dataclass(obj) and not isinstance(obj, type):
+        # Plain-data dataclasses (e.g. MergeResult) serialize field-by-field.
+        return asdict(obj)
     raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
